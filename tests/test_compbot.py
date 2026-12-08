@@ -821,3 +821,39 @@ def test_extension_end_to_end(tmp_path, monkeypatch):
     rows = dict(conn.execute("SELECT node_id, status FROM comps").fetchall())
     assert rows == {"1": "entered", "2": "skipped", "3": "skipped"}
     assert conn.execute("SELECT entry_domain FROM comps WHERE node_id = '1'").fetchone()[0] == "127.0.0.2"
+
+
+def test_run_check_network_failures_alert_once_then_recover(tmp_path, monkeypatch, caplog):
+    import requests
+    from compbot import __main__ as cli
+    conn = db.connect(tmp_path / "t.db")
+    posts = []
+    monkeypatch.setattr(cli.discord, "post", lambda url, text: posts.append(text))
+    url = "https://script.google.com/macros/s/abc/exec?key=secret-123"
+
+    def down(c, n):
+        raise requests.exceptions.SSLError(f"Max retries exceeded with url: {url}")
+
+    failures = {"inbox": 0}
+    with caplog.at_level("ERROR"):
+        for _ in range(4):
+            cli.run_check("inbox", down, cfg(), conn, failures)
+    assert len(posts) == 1 and "network problem" in posts[0]
+    assert "secret-123" not in caplog.text and "Traceback" not in caplog.text
+    cli.run_check("inbox", lambda c, n: [], cfg(), conn, failures)
+    assert failures["inbox"] == 0 and posts[-1] == "✅ The inbox check is working again."
+    cli.run_check("inbox", lambda c, n: [], cfg(), conn, failures)
+    assert len(posts) == 2  # no repeat "working again"
+
+
+def test_run_check_other_errors_keep_traceback(tmp_path, monkeypatch, caplog):
+    from compbot import __main__ as cli
+    conn = db.connect(tmp_path / "t.db")
+    monkeypatch.setattr(cli.discord, "post", lambda url, text: None)
+
+    def broken(c, n):
+        raise ValueError("bad json from key=abc")
+
+    with caplog.at_level("ERROR"):
+        cli.run_check("inbox", broken, cfg(), conn, {"inbox": 0})
+    assert "Traceback" in caplog.text and "key=***" in caplog.text and "key=abc" not in caplog.text

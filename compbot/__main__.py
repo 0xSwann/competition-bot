@@ -1,9 +1,12 @@
 """Command line: python -m compbot <command>"""
 import argparse
 import logging
+import re
 import logging.handlers
 import time
 import traceback
+
+import requests
 
 from . import config, db, discord, entry, feed, inbox, stats
 
@@ -54,6 +57,45 @@ def main() -> None:
 HEARTBEAT_SECONDS = 5 * 60
 
 
+ALERT_AFTER = 3  # failures in a row before Discord hears about it
+
+
+def _hide_secrets(text: str) -> str:
+    """Keeps the relay key out of the log and Discord."""
+    return re.sub(r"(key=)[^&\s'\")]+", r"\1***", text)
+
+
+def run_check(name, fn, cfg, conn, failures) -> None:
+    """Runs one check, logs it, and tells Discord when it keeps failing and when it recovers."""
+    try:
+        found = fn(cfg, conn)
+    except requests.exceptions.RequestException as e:
+        # Couldn't reach the site (Wi-Fi drop, VPN, antivirus, site down): one line is enough.
+        failures[name] += 1
+        logging.error("%s check failed (network): %s", name, _hide_secrets(str(e)))
+        hint = "Looks like a network problem on the PC (internet, VPN or antivirus), not the bot."
+    except Exception:
+        failures[name] += 1
+        logging.error("%s check failed:\n%s", name, _hide_secrets(traceback.format_exc()))
+        hint = "See data/compbot.log."
+    else:
+        logging.info("%s check ok: %d found", name, len(found))
+        db.set_state(conn, f"last_{name}_ok", db.now())
+        if failures[name] >= ALERT_AFTER:
+            _tell(cfg, f"✅ The {name} check is working again.")
+        failures[name] = 0
+        return
+    if failures[name] == ALERT_AFTER:  # tell you once if something keeps breaking
+        _tell(cfg, f"⚠️ The {name} check has failed {ALERT_AFTER} times in a row. {hint}")
+
+
+def _tell(cfg, text: str) -> None:
+    try:
+        discord.post(cfg.discord_webhook, text)
+    except Exception:
+        pass
+
+
 def run_forever(cfg, conn) -> None:
     # Keeps at most about 3 MB of log: compbot.log plus two older files.
     handler = logging.handlers.RotatingFileHandler(
@@ -74,19 +116,7 @@ def run_forever(cfg, conn) -> None:
         ):
             if now < due:
                 continue
-            try:
-                found = fn(cfg, conn)
-                logging.info("%s check ok: %d found", name, len(found))
-                db.set_state(conn, f"last_{name}_ok", db.now())
-                failures[name] = 0
-            except Exception:
-                failures[name] += 1
-                logging.error("%s check failed:\n%s", name, traceback.format_exc())
-                if failures[name] == 3:  # tell you once if something keeps breaking
-                    try:
-                        discord.post(cfg.discord_webhook, f"⚠️ The {name} check has failed 3 times in a row. See data/compbot.log.")
-                    except Exception:
-                        pass
+            run_check(name, fn, cfg, conn, failures)
             if name == "feed":
                 next_feed = now + minutes * 60
             else:
